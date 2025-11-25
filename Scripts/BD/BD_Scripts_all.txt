@@ -1,0 +1,309 @@
+--- CREATE THE ENVIRONMENT (WAREHOUSE), DATABASE, 
+--- AND OBJECTS (SCHEMA AND STAGE), ROLE AND USER, GRANTS in the objects 
+ 
+
+1-
+CREATE WAREHOUSE BD_WAREHOUSE
+  WITH
+    WAREHOUSE_TYPE = 'STANDARD',
+    WAREHOUSE_SIZE = 'XSMALL',
+    MIN_CLUSTER_COUNT = 1,
+    MAX_CLUSTER_COUNT = 2,
+    SCALING_POLICY = 'STANDARD',
+    AUTO_SUSPEND = 300, -- Corresponds to "Suspend After 5 min(s) of inactivity"
+    AUTO_RESUME = TRUE,
+    INITIALLY_SUSPENDED = FALSE, -- To make it immediately available after creation
+    ENABLE_QUERY_ACCELERATION = TRUE
+;
+--drop warehouse BD_WAREHOUSE
+
+2-
+create database BD_DATABASE
+create schema stage_objects
+create stage stage_files
+
+3-
+// Create role for Data Engineers
+
+CREATE ROLE DATA_ENGINEER;
+GRANT USAGE ON WAREHOUSE BD_WAREHOUSE TO ROLE DATA_ENGINEER;
+
+// Setting up users with roles
+
+// Data Scientists
+CREATE USER DE1 PASSWORD = 'DE1' LOGIN_NAME = 'DE1' DEFAULT_ROLE='DATA_ENGINEER' DEFAULT_WAREHOUSE = 'BD_WAREHOUSE'  MUST_CHANGE_PASSWORD = FALSE;
+
+GRANT ROLE DATA_ENGINEER TO USER DE1;
+
+
+
+
+// Create role for Data Engineers
+
+CREATE ROLE DATA_ENGINEER;
+GRANT USAGE ON WAREHOUSE BD_WAREHOUSE TO ROLE DATA_ENGINEER;
+
+// Setting up users with roles
+
+// Data Engineer
+CREATE USER DE1 PASSWORD = 'DE1' LOGIN_NAME = 'DE1' DEFAULT_ROLE='DATA_ENGINEER' DEFAULT_WAREHOUSE = 'BD_WAREHOUSE'  MUST_CHANGE_PASSWORD = FALSE;
+
+GRANT ROLE DATA_ENGINEER TO USER DE1;
+
+
+-- Grant access to the Database object (This makes it visible)
+GRANT USAGE ON DATABASE BD_DATABASE TO ROLE DATA_ENGINEER;
+
+-- Grant access to the Schema (usually 'PUBLIC' or your specific schema)
+GRANT USAGE ON SCHEMA BD_DATABASE.PUBLIC TO ROLE DATA_ENGINEER;
+
+-- Grant access to select data from tables (Optional but usually necessary)
+-- This grants access to all CURRENT tables
+GRANT SELECT ON ALL TABLES IN SCHEMA BD_DATABASE.PUBLIC TO ROLE DATA_ENGINEER;
+GRANT SELECT ON ALL TABLES IN SCHEMA BD_DATABASE.stage_objects TO ROLE DATA_ENGINEER;
+
+-- This ensures the role can see any NEW tables created in the future
+GRANT SELECT ON FUTURE TABLES IN SCHEMA BD_DATABASE.PUBLIC TO ROLE DATA_ENGINEER;
+GRANT SELECT ON FUTURE TABLES IN SCHEMA BD_DATABASE.stage_objects TO ROLE DATA_ENGINEER;
+
+-- Allow the role to see the 'PUBLIC' schema
+GRANT USAGE ON SCHEMA BD_DATABASE.PUBLIC TO ROLE DATA_ENGINEER;
+
+-- Allow the role to see the 'STAGE_OBJECTS' schema
+GRANT USAGE ON SCHEMA BD_DATABASE.STAGE_OBJECTS TO ROLE DATA_ENGINEER;
+
+-- Grant access to read data from tables in STAGE_OBJECTS
+GRANT SELECT ON ALL TABLES IN SCHEMA BD_DATABASE.STAGE_OBJECTS TO ROLE DATA_ENGINEER;
+GRANT SELECT ON FUTURE TABLES IN SCHEMA BD_DATABASE.STAGE_OBJECTS TO ROLE DATA_ENGINEER;
+
+-- Grant access to use Snowflake Stages (if you have file stages in there)
+GRANT USAGE ON ALL STAGES IN SCHEMA BD_DATABASE.STAGE_OBJECTS TO ROLE DATA_ENGINEER;
+GRANT USAGE ON FUTURE STAGES IN SCHEMA BD_DATABASE.STAGE_OBJECTS TO ROLE DATA_ENGINEER;
+
+-- For existing tables
+GRANT SELECT ON ALL TABLES IN SCHEMA BD_DATABASE.STAGE_OBJECTS TO ROLE DATA_ENGINEER;
+
+-- For any new tables created in the future
+GRANT SELECT ON FUTURE TABLES IN SCHEMA BD_DATABASE.STAGE_OBJECTS TO ROLE DATA_ENGINEER;
+
+-- For existing stages
+GRANT USAGE ON ALL STAGES IN SCHEMA BD_DATABASE.STAGE_OBJECTS TO ROLE DATA_ENGINEER;
+
+-- For any new stages created in the future
+GRANT USAGE ON FUTURE STAGES IN SCHEMA BD_DATABASE.STAGE_OBJECTS TO ROLE DATA_ENGINEER;
+
+-- For existing file formats
+GRANT USAGE ON ALL FILE FORMATS IN SCHEMA BD_DATABASE.STAGE_OBJECTS TO ROLE DATA_ENGINEER;
+
+-- For any new file formats created in the future
+GRANT USAGE ON FUTURE FILE FORMATS IN SCHEMA BD_DATABASE.STAGE_OBJECTS TO ROLE DATA_ENGINEER;
+
+-- Grant permissions for existing internal stages
+GRANT READ, WRITE ON ALL STAGES IN SCHEMA BD_DATABASE.STAGE_OBJECTS TO ROLE DATA_ENGINEER;
+
+-- Grant permissions for any future internal stages
+GRANT READ, WRITE ON FUTURE STAGES IN SCHEMA BD_DATABASE.STAGE_OBJECTS TO ROLE DATA_ENGINEER;
+
+--COMMAND TO SHOW INTERNAL STAGES
+SHOW STAGES IN SCHEMA BD_DATABASE.STAGE_OBJECTS;
+
+list @stage_objects.stage_files
+
+----------------------------------- 
+-- DATA MODEL FOR THE BD FILE (JSON)
+
+
+
+
+
+create table public.Accounts_json (
+raw_file variant
+)
+
+drop table stage_objects.Accounts_json
+
+create file format PUBLIC.bd_file_format
+type = 'JSON'
+
+desc file format bd_file_format
+
+--- IMPORT FILE
+COPY INTO public.Accounts_json
+FROM @stage_objects.stage_files
+FILE_FORMAT = (FORMAT_NAME = BD_DATABASE.STAGE_OBJECTS.bd_file_format, STRIP_OUTER_ARRAY = true)
+pattern ='.*accounts*.*'
+
+SELECT *
+FROM public.Accounts_json
+
+
+
+-----------------------------------------------------------------------------------------------------------------------
+
+--- extract data from the json
+SELECT
+  -- 1. Top-level keys. You access these directly.
+  RAW_FILE:Billable::BOOLEAN AS Billable,
+  RAW_FILE:BillingAccountDescription::STRING AS BillingAccountDescription,
+  RAW_FILE:BillingNumber::STRING AS BillingNumber,
+  RAW_FILE:BillingStartDate::TIMESTAMP_NTZ AS BillingStartDate,
+  RAW_FILE:BillingEndDate::TIMESTAMP_NTZ AS BillingEndDate,
+  
+  -- 2. Keys from the nested array. You access these from the FLATTEN object.
+  alloc.VALUE:AccountId::STRING AS AccountId,
+  alloc.VALUE:AsOfDate::TIMESTAMP_NTZ AS AsOfDate,
+  alloc.VALUE:ClassID::STRING AS ClassID,
+  alloc.VALUE:ClassName::STRING AS ClassName,
+  alloc.VALUE:SupervisedEmv::NUMBER(38,4) AS SupervisedEmv,
+  alloc.VALUE:TotalEmv::NUMBER(38,4) AS TotalEmv,
+  alloc.VALUE:UnsupervisedEmv::NUMBER(38,0) AS UnsupervisedEmv
+
+FROM
+  Accounts_json,
+  LATERAL FLATTEN(input => RAW_FILE:ClassAllocation) alloc;
+
+
+--- generate the key automatically
+SELECT DISTINCT
+  concat('alloc.VALUE:',keys.VALUE,'::STRING AS ',keys.VALUE,',')::STRING AS key_name
+FROM
+  Accounts_json,
+  LATERAL FLATTEN(input => RAW_FILE:Holdings) alloc, -- 1. Explode the array
+  LATERAL FLATTEN(input => OBJECT_KEYS(alloc.VALUE)) keys; -- 2. Get all keys from each object and explode them
+
+--- get the type of the key automatically
+  SELECT
+  keys.VALUE::STRING AS key_name,
+  TYPEOF(alloc.VALUE[key_name]) AS data_type, -- Get the type of the value
+  COUNT(*) AS occurrence_count
+FROM
+  Accounts_json,
+  LATERAL FLATTEN(input => RAW_FILE:Holdings) alloc, -- Explode the array
+  LATERAL FLATTEN(input => OBJECT_KEYS(alloc.VALUE)) keys  -- Get all keys from each object
+GROUP BY
+  key_name,
+  data_type
+ORDER BY
+  key_name,
+  occurrence_count DESC;
+
+--- get the key from raw_files
+
+SELECT DISTINCT
+ -- keys.VALUE::STRING AS top_level_key_name
+ concat('RAW_FILE:',keys.VALUE,'::STRING AS ',keys.VALUE,',')::STRING AS top_level_key_name
+FROM
+  Accounts_json,
+  LATERAL FLATTEN(input => OBJECT_KEYS(RAW_FILE)) keys;
+
+
+  SELECT DISTINCT
+  --keys.VALUE::STRING AS key_name
+  concat('RAW_FILE:',keys.VALUE,'::STRING AS ',keys.VALUE,',')::STRING
+FROM
+  Accounts_json,
+  LATERAL FLATTEN(input => OBJECT_KEYS(RAW_FILE)) keys
+WHERE
+  TYPEOF(RAW_FILE[keys.VALUE]) != 'ARRAY';
+  
+--------
+create table account_holdings as
+SELECT
+alloc.VALUE:AccountId::STRING AS AccountId,
+alloc.VALUE:AlternateId::STRING AS AlternateId,
+alloc.VALUE:PaydownFactor::STRING AS PaydownFactor,
+alloc.VALUE:ProviderIssueType::STRING AS ProviderIssueType,
+alloc.VALUE:AssetName::STRING AS AssetName,
+alloc.VALUE:Cash::STRING AS Cash,
+alloc.VALUE:IssueType::STRING AS IssueType,
+alloc.VALUE:SegmentName::STRING AS SegmentName,
+alloc.VALUE:ClassID::STRING AS ClassID,
+alloc.VALUE:CouponRate::STRING AS CouponRate,
+alloc.VALUE:Billable::STRING AS Billable,
+alloc.VALUE:MaturityDate::STRING AS MaturityDate,
+alloc.VALUE:MoneyMarket::STRING AS MoneyMarket,
+alloc.VALUE:Units::STRING AS Units,
+alloc.VALUE:SuperclassID::STRING AS SuperclassID,
+alloc.VALUE:Discretionary::STRING AS Discretionary,
+alloc.VALUE:LongHolding::STRING AS LongHolding,
+alloc.VALUE:SegmentID::STRING AS SegmentID,
+alloc.VALUE:AssetNameShort::STRING AS AssetNameShort,
+alloc.VALUE:Yield::STRING AS Yield,
+alloc.VALUE:AsOfDate::STRING AS AsOfDate,
+alloc.VALUE:Cusip::STRING AS Cusip,
+alloc.VALUE:Supervised::STRING AS Supervised,
+alloc.VALUE:SuperclassName::STRING AS SuperclassName,
+alloc.VALUE:MarketValue::STRING AS MarketValue,
+alloc.VALUE:VotingAuthority::STRING AS VotingAuthority,
+alloc.VALUE:AssetId::STRING AS AssetId,
+alloc.VALUE:AssetTags::STRING AS AssetTags,
+alloc.VALUE:ClassName::STRING AS ClassName,
+alloc.VALUE:InvestmentDiscretion::STRING AS InvestmentDiscretion,
+alloc.VALUE:DisplayCusip::STRING AS DisplayCusip,
+alloc.VALUE:Accrual::STRING AS Accrual,
+alloc.VALUE:CallDate::STRING AS CallDate,
+alloc.VALUE:Exchange::STRING AS Exchange,
+alloc.VALUE:Id::STRING AS Id,
+alloc.VALUE:Sector::STRING AS Sector,
+alloc.VALUE:Ticker::STRING AS Ticker,
+alloc.VALUE:MuniState::STRING AS MuniState,
+alloc.VALUE:PriceFactor::STRING AS PriceFactor
+FROM
+  Accounts_json,
+  LATERAL FLATTEN(input => RAW_FILE:Holdings) alloc;
+
+select count (distinct accountid)
+from account_holdings
+
+create table account_header as
+select 
+RAW_FILE:Benchmarks::STRING AS Benchmarks,
+RAW_FILE:BillingStartDate::STRING AS BillingStartDate,
+RAW_FILE:HistoryStartDate::STRING AS HistoryStartDate,
+RAW_FILE:LastReconciledDate::STRING AS LastReconciledDate,
+RAW_FILE:AsOfDate::STRING AS AsOfDate,
+RAW_FILE:AccountCategory::STRING AS AccountCategory,
+RAW_FILE:AccountNumber::STRING AS AccountNumber,
+RAW_FILE:Supervised::STRING AS Supervised,
+RAW_FILE:AccountOwners::STRING AS AccountOwners,
+RAW_FILE:AccountType::STRING AS AccountType,
+RAW_FILE:BillingEndDate::STRING AS BillingEndDate,
+RAW_FILE:IsSleeveAccount::STRING AS IsSleeveAccount,
+RAW_FILE:LongNumber::STRING AS LongNumber,
+RAW_FILE:OtherBillingMethod::STRING AS OtherBillingMethod,
+RAW_FILE:RepCodes::STRING AS RepCodes,
+RAW_FILE:BillingNumber::STRING AS BillingNumber,
+RAW_FILE:ClosedDate::STRING AS ClosedDate,
+RAW_FILE:ClosedWhen::STRING AS ClosedWhen,
+RAW_FILE:BillingAccountDescription::STRING AS BillingAccountDescription,
+RAW_FILE:StartDate::STRING AS StartDate,
+RAW_FILE:TaxStatus::STRING AS TaxStatus,
+RAW_FILE:Id::STRING AS Id,
+RAW_FILE:PerformanceStartDate::STRING AS PerformanceStartDate,
+RAW_FILE:AccountRegistrationType::STRING AS AccountRegistrationType,
+RAW_FILE:Billable::STRING AS Billable,
+RAW_FILE:DataProvider::STRING AS DataProvider,
+RAW_FILE:CreateDate::STRING AS CreateDate,
+RAW_FILE:DataProviderId::STRING AS DataProviderId,
+RAW_FILE:AccountSubCategory::STRING AS AccountSubCategory,
+RAW_FILE:CustodialAccountName::STRING AS CustodialAccountName,
+RAW_FILE:Custodian::STRING AS Custodian,
+RAW_FILE:PositionOnly::STRING AS PositionOnly,
+RAW_FILE:TaxMethodology::STRING AS TaxMethodology,
+RAW_FILE:AccountOwnerType::STRING AS AccountOwnerType,
+RAW_FILE:Discretionary::STRING AS Discretionary,
+RAW_FILE:ExternalBillingAccountID::STRING AS ExternalBillingAccountID,
+RAW_FILE:Name::STRING AS Name,
+RAW_FILE:PayByInvoice::STRING AS PayByInvoice
+FROM
+  Accounts_json
+
+select *
+from account_holdings a
+join account_header b on a.AccountId = b.id
+where b.id = '3842881'
+
+
+select id, *
+from account_header
+where name like '%Rogers Family Trust%'

@@ -1,0 +1,112 @@
+-- 1. Create a stage object that is pointing to 's3://snowflake-assignments-mc/unstructureddata/'
+
+create database JSON_FILE
+
+CREATE STAGE AWS3
+URL = 's3://snowflake-assignments-mc/unstructureddata/'
+
+LIST @AWS3
+
+-- 2. Create a file format object that is using TYPE = JSON
+
+CREATE FILE FORMAT JSON_DATA
+TYPE = JSON
+
+DESC FILE FORMAT JSON_DATA
+
+-- 3. Create a table called JSON_RAW with one column
+-- Column name: Raw
+
+-- Column type: Variant
+
+CREATE OR REPLACE TABLE JSON_RAW(
+RAW VARIANT
+)
+
+COPY INTO JSON_RAW
+FROM @AWS3
+FILE_FORMAT = JSON_DATA
+
+
+-- 1. Query from the previously created JSON_RAW  table.
+
+SELECT *
+FROM JSON_RAW
+
+
+-- 2. Select the attributes
+
+-- first_name
+
+-- last_name
+
+-- skills
+
+-- and query these columns.
+
+select 
+    RAW:first_name::String as first_name,
+    RAW:last_name::String as last_name,
+    RAW:Skills::String as skills_name
+from JSON_RAW
+
+select *
+from json_raw
+
+
+-- 2. The skills column contains an array. Query the first two values in the skills attribute for every record in a separate column:
+
+-- first_name
+
+-- last_name
+
+-- skills_1
+
+-- skills_2
+
+select 
+    RAW:first_name::String as first_name,
+    RAW:last_name::String as last_name,
+    RAW:Skills[0]::String as skills_1,
+    RAW:Skills[1]::String as skills_2
+from JSON_RAW
+
+
+
+
+
+
+-- 3. Create a table and insert the data for these 4 columns in that table.
+
+create table json_flat (
+first_name varchar,
+last_name varchar,
+skill varchar
+)
+
+
+
+insert into json_flat
+select 
+    RAW:first_name::String as first_name,
+    RAW:last_name::String as last_name,
+    RAW:Skills[0]::String as skills
+from JSON_RAW
+union all 
+select 
+    RAW:first_name::String as first_name,
+    RAW:last_name::String as last_name,
+    RAW:Skills[1]::String as skills
+from JSON_RAW
+
+-- Questions for this assignment
+-- What is the first skill of the person with first_name 'Florina'?
+
+select *
+from json_flat
+where first_name = 'Florina'
+
+select
+    RAW:first_name::STRING as First_name,
+    f.value::STRING as Skills
+from JSON_RAW, table(flatten(RAW:Skills)) f 
